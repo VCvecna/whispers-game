@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Whispers in the Static — Prototype</title>
+  <style>
+    html,body{height:100%;margin:0;background:#000;color:#ddd;font-family:Inter,system-ui,Segoe UI,Roboto,Helvetica,Arial}
+    #game{display:block;width:100%;height:100vh;background:#050505}
+    #ui{position:fixed;left:12px;bottom:12px;z-index:10;}
+    .panel{backdrop-filter:blur(4px);background:rgba(0,0,0,0.45);padding:8px;border-radius:8px;border:1px solid rgba(255,255,255,0.04)}
+    #instructions{max-width:380px}
+    #overlay{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;z-index:20}
+    #overlay .box{background:#060606bb;color:#fff;padding:24px;border-radius:12px;text-align:center}
+    button{background:#111;border:1px solid #333;color:#ddd;padding:6px 10px;border-radius:6px;cursor:pointer}
+    button.primary{background:#7b1fa2;border-color:#9c27b0}
+  </style>
+</head>
+<body>
+  <canvas id="game"></canvas>
+
+  <div id="ui" class="panel">
+    <div id="instructions">
+      <strong>Whispers — Prototype</strong>
+      <div style="font-size:13px;margin-top:6px">Controls: <br>W/A/S/D — move · E — toggle radio · Arrow Left/Right — tune dial · Shift — sprint</div>
+      <div style="font-size:13px;margin-top:6px">Objective: survive and find the correct frequency. Static gets louder when the monster is near.</div>
+      <div style="margin-top:8px">
+        <button id="restart">Restart</button>
+        <button id="help" style="margin-left:6px">How to win</button>
+      </div>
+    </div>
+    <div style="margin-top:8px;font-size:13px">Radio: <span id="freqLabel">50</span> · <span id="radioState">OFF</span></div>
+    <div style="width:200px;height:8px;background:#111;margin-top:8px;border-radius:6px;overflow:hidden">
+      <div id="batteryBar" style="height:100%;width:100%;background:linear-gradient(90deg,#3b82f6,#06b6d4)"></div>
+    </div>
+  </div>
+
+  <div id="overlay"></div>
+
+  <script>
+  // Small single-file prototype: top-down canvas, player with light, simple AI.
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  let w=canvas.width=innerWidth, h=canvas.height=innerHeight;
+  window.addEventListener('resize',()=>{w=canvas.width=innerWidth;h=canvas.height=innerHeight});
+
+  // Game state
+  const player = {x:w/2,y:h/2,r:12,spd:120, sprintMult:1.8};
+  const monster = {x:200,y:200,r:16,spd:50,active:false};
+  const walls = [];
+
+  // make a few rectangular rooms (simple)
+  walls.push({x:50,y:50,w: w-100, h: h/2 - 80});
+  walls.push({x:50,y:h/2 + 0, w: w-100, h: h/2 - 100});
+  // inner obstacles
+  walls.push({x:150,y:150,w:220,h:18});
+  walls.push({x:w-350,y:250,w:18,h:260});
+
+  let keys = {};
+  addEventListener('keydown',e=>keys[e.key.toLowerCase()]=true);
+  addEventListener('keyup',e=>keys[e.key.toLowerCase()]=false);
+
+  // Radio state
+  let radioOn = false; // E toggles
+  let freq = 50; // 0..100
+  const targetFreq = Math.floor(Math.random()*20)+40; // secret area between 40..60
+
+  const freqLabel = document.getElementById('freqLabel');
+  const radioState = document.getElementById('radioState');
+  const batteryBar = document.getElementById('batteryBar');
+
+  document.getElementById('restart').onclick = ()=>reset();
+  document.getElementById('help').onclick = ()=>alert('Tune the radio (← →) to the correct frequency and avoid the monster. When the dial is close to the correct frequency you will hear whispers. Survive long enough.');
+
+  addEventListener('keydown', e=>{
+    if(e.key.toLowerCase()==='e') toggleRadio();
+    if(e.key==='ArrowLeft'){ freq=Math.max(0,freq-1); updateUI(); }
+    if(e.key==='ArrowRight'){ freq=Math.min(100,freq+1); updateUI(); }
+  });
+
+  function updateUI(){ freqLabel.textContent = freq; radioState.textContent = radioOn? 'ON':'OFF'; }
+
+  // Simple audio: white noise source whose volume depends on "staticIntensity".
+  let audioCtx, noiseNode, noiseGain, whisperOsc;
+  function setupAudio(){
+    audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+    // create white noise buffer
+    const bufferSize = 2 * audioCtx.sampleRate;
+    const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for(let i=0;i<bufferSize;i++) data[i] = (Math.random()*2-1)*0.25;
+
+    noiseNode = audioCtx.createBufferSource();
+    noiseNode.buffer = buffer;
+    noiseNode.loop = true;
+    noiseGain = audioCtx.createGain();
+    noiseGain.gain.value = 0;
+    noiseNode.connect(noiseGain).connect(audioCtx.destination);
+    noiseNode.start();
+
+    // whisper: sine with low volume when near target freq
+    whisperOsc = audioCtx.createOscillator();
+    const whisperGain = audioCtx.createGain();
+    whisperGain.gain.value = 0;
+    whisperOsc.type = 'sine';
+    whisperOsc.frequency.value = 220;
+    whisperOsc.connect(whisperGain).connect(audioCtx.destination);
+    whisperOsc.start();
+
+    // expose whisperGain for later
+    whisperGainNode = whisperGain;
+  }
+
+  function toggleRadio(){
+    if(!audioCtx) setupAudio();
+    radioOn = !radioOn;
+    radioState.textContent = radioOn? 'ON' : 'OFF';
+  }
+
+  // game loop
+  let last=performance.now();
+  let battery=1; // 0..1
+  let gameOver=false;
+  let overlay = document.getElementById('overlay');
+
+  function reset(){
+    player.x=w/2;player.y=h/2; monster.x=120;monster.y=120; battery=1; radioOn=false; updateUI(); gameOver=false; overlay.innerHTML='';
+  }
+
+  function drawRoom(){
+    // background
+    ctx.fillStyle='#060606';
+    ctx.fillRect(0,0,w,h);
+    // draw walls as rectangles with subtle lit edges
+    ctx.fillStyle='#0b0b0b';
+    for(const s of walls){ ctx.fillRect(s.x,s.y,s.w,s.h); }
+  }
+
+  function clampToWalls(pos){
+    // very simple clamping: prevent leaving canvas edges
+    pos.x = Math.max(20, Math.min(w-20, pos.x));
+    pos.y = Math.max(20, Math.min(h-20, pos.y));
+  }
+
+  function update(dt){
+    if(gameOver) return;
+    // movement
+    let vx=0, vy=0;
+    if(keys['w']) vy-=1; if(keys['s']) vy+=1; if(keys['a']) vx-=1; if(keys['d']) vx+=1;
+    const sprint = keys['shift']?player.sprintMult:1;
+    if(vx||vy){ const len = Math.hypot(vx,vy); vx/=len; vy/=len; player.x+=vx*player.spd*sprint*dt; player.y+=vy*player.spd*sprint*dt; }
+    clampToWalls(player);
+
+    // battery drains if radio on
+    if(radioOn){ battery -= 0.02*dt; battery = Math.max(0,battery); if(battery===0){ radioOn=false; if(whisperGainNode) whisperGainNode.gain.value=0; } }
+    batteryBar.style.width = Math.round(battery*100)+'%';
+
+    // radio audio: static intensity = base + closeness to monster
+    const dist = Math.hypot(monster.x-player.x, monster.y-player.y);
+    const safety = Math.max(0, Math.min(1, (800-dist)/800)); // 0..1 as monster nears
+    const dialAccuracy = 1 - Math.abs(freq - targetFreq)/100; // 0..1
+
+    const staticIntensity = radioOn ? (0.1 + safety*0.9) : (safety*0.4);
+    if(noiseGain) noiseGain.gain.linearRampToValueAtTime(staticIntensity, audioCtx.currentTime+0.05);
+    if(typeof whisperGainNode!=='undefined'){
+      // whisper becomes audible when dial close to target
+      const whisperVol = radioOn ? (Math.max(0, (dialAccuracy - 0.6))*1.6) : 0;
+      whisperGainNode.gain.linearRampToValueAtTime(whisperVol, audioCtx.currentTime+0.05);
+    }
+
+    // monster AI: attracted by radio + sound (safety)
+    let attraction = radioOn? 1.0 : 0.3;
+    // increase attraction when dial is close
+    attraction += (dialAccuracy*0.8);
+    // also more attracted when battery low? (no)
+
+    // move toward player
+    const dx = player.x - monster.x; const dy = player.y - monster.y;
+    const mdist = Math.hypot(dx,dy);
+    if(mdist<30){
+      // caught
+      endGame(false);
+    } else {
+      // speed scales with attraction and closeness
+      const speed = monster.spd * (0.5 + attraction) * (1 + (1 - Math.min(1,mdist/800)));
+      monster.x += (dx/mdist) * speed * dt;
+      monster.y += (dy/mdist) * speed * dt;
+    }
+
+    // if dial accuracy very high and player keeps it for a while -> win condition
+    if(dialAccuracy > 0.98 && radioOn){
+      // require holding for a short time
+      heldTime = Math.min(heldTime + dt, 3);
+      if(heldTime >= 3) endGame(true);
+    } else heldTime = 0;
+  }
+
+  let heldTime = 0;
+  function endGame(win){
+    gameOver = true;
+    overlay.innerHTML = `<div class="box"><h1>${win? 'FREQUENCY LOCKED' : 'YOU WERE CAUGHT'}</h1><p style="opacity:0.9">${win? 'The whispers resolve into a sentence. You stagger away as the broadcast ceases.' : 'A scraping breath, then silence.'}</p><div style="margin-top:12px"><button id=playAgain class=primary>Play Again</button></div></div>`;
+    document.getElementById('playAgain').onclick = ()=>{ reset(); }
+  }
+
+  function render(){
+    // draw room
+    drawRoom();
+
+    // darkness overlay with light circle around player
+    ctx.save();
+    // black full
+    ctx.fillStyle='rgba(0,0,0,0.95)';
+    ctx.fillRect(0,0,w,h);
+    // composite to cut circle
+    ctx.globalCompositeOperation = 'destination-out';
+    const lightRadius = 180 + (battery*120);
+    const grad = ctx.createRadialGradient(player.x,player.y,20,player.x,player.y,lightRadius);
+    grad.addColorStop(0,'rgba(0,0,0,1)');
+    grad.addColorStop(0.2,'rgba(0,0,0,0.8)');
+    grad.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath(); ctx.arc(player.x,player.y, lightRadius,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+
+    // draw player as faint silhouette
+    ctx.fillStyle='#d6d6d6'; ctx.beginPath(); ctx.arc(player.x,player.y,player.r,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle='rgba(255,255,255,0.06)'; ctx.stroke();
+
+    // draw monster as a darker blob that is visible only through faint outline
+    const mDist = Math.hypot(monster.x-player.x, monster.y-player.y);
+    const visible = Math.max(0, 1 - (mDist/900));
+    ctx.save();
+    ctx.globalAlpha = 0.15 + visible*0.5;
+    ctx.fillStyle='#0b0b0b'; ctx.beginPath(); ctx.arc(monster.x,monster.y,monster.r+6,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+
+    // HUD: whisper meter
+    ctx.fillStyle='rgba(255,255,255,0.06)'; ctx.fillRect(12,h-36,220,18);
+    // static meter based on proximity
+    const proximity = Math.max(0, Math.min(1, (800 - Math.hypot(monster.x-player.x, monster.y-player.y))/800));
+    ctx.fillStyle='rgba(255,255,255,0.12)'; ctx.fillRect(14,h-34,Math.round(216*proximity),14);
+    ctx.fillStyle='#fff'; ctx.font='12px system-ui'; ctx.fillText('Static',18,h-42);
+
+    // small debug: target freq (hidden in a real game)
+    ctx.fillStyle='rgba(255,255,255,0.06)'; ctx.font='11px system-ui'; ctx.fillText('(debug) secret freq: ' + targetFreq, w-220, 20);
+  }
+
+  function loop(now){
+    const dt = Math.min(0.04, (now-last)/1000);
+    last = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  // start
+  updateUI();
+  reset();
+  requestAnimationFrame(loop);
+
+  // unlock audio on first user gesture
+  addEventListener('pointerdown', ()=>{ if(!audioCtx) setupAudio(); }, {once:true});
+  </script>
+</body>
+</html>
